@@ -1,5 +1,9 @@
 """Indexação: mensagem (str) -> vetor (np.ndarray).
 
+Definições:
+- Corpus: lista de documentos ou palavras para consulta (list[str])
+- Vocabulário: dicionário de palavras para índices (dict[str, int])
+
 Você implementa. Passos (ver README do chat):
   1. normalize(text)          -> str
   2. tokenize(text)           -> list[str]
@@ -10,9 +14,12 @@ Você implementa. Passos (ver README do chat):
   7. l2_normalize(v)          -> np.ndarray [V]
   8. embed(message)           -> np.ndarray [V]       (transform)
 """
+import json
 import unicodedata
+from pathlib import Path
 
-import numpy as np  # noqa: F401
+import numpy as np
+
 
 class Indexer:
   """Classe para indexação de mensagens.
@@ -33,6 +40,25 @@ class Indexer:
     normalized_vector = l2_normalize(tfidf_vector)
     normalized_vector = normalized_vector.astype(np.float32)  # Ensure the vector is of type float32
     return normalized_vector
+
+  def save(self, path):
+    """Salva vocab (vocab.json) e idf (idf.npy) na pasta path."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    with open(path / "vocab.json", "w", encoding="utf-8") as f:
+      json.dump(self.vocab, f, ensure_ascii=False, indent=4)
+    np.save(path / "idf.npy", self.idf)
+
+  @classmethod
+  def load(cls, path):
+    """Carrega um Indexer salvo com save(), sem refazer o fit."""
+    path = Path(path)
+    indexer = cls()
+    with open(path / "vocab.json", encoding="utf-8") as f:
+      indexer.vocab = json.load(f)
+    indexer.idf = np.load(path / "idf.npy")
+    return indexer
+
 
 def normalize(text: str) -> str:
   """Normaliza o texto.

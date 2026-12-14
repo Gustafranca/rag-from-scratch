@@ -47,6 +47,7 @@ O processo tem duas fases:
 |---|---|---|---|
 | **fit** (treino) | uma vez, sobre todos os documentos | 1, 2, 3, 4 | `vocab` e `idf` |
 | **embed** (uso) | a cada mensagem nova | 1, 2, 5, 6, 7 | nada, só devolve o vetor |
+| **retrieve** (busca) | a cada pergunta | embed + `D @ q` | ver seção Retrieve |
 
 O `vocab` e o `idf` são calculados **só no fit** e reutilizados em todo `embed`. A mensagem do usuário nunca altera o vocabulário.
 
@@ -235,30 +236,6 @@ Para conferir: `np.linalg.norm(v)` tem que dar `1.0`.
 
 ---
 
-## Passo 9: busca (similaridade)
-
-**Para que serve:** achar quais documentos respondem à pergunta.
-
-**Fórmula:** com vetores normalizados, `similaridade(q, d) = q · d = Σ qᵢ·dᵢ` (`q @ d` no numpy). O resultado vai de 0 (nada em comum) a 1 (idênticos).
-
-**Algoritmo:**
-1. No fit, calcular o vetor de cada documento do corpus e empilhar numa matriz `D` de forma `(N, V)`.
-2. Para uma pergunta, `q = embed(pergunta)`.
-3. `scores = D @ q` dá um score por documento.
-4. Ordenar do maior para o menor com `np.argsort(-scores)` e pegar os top-k.
-
-**Exemplo:** pergunta `"o gato"`
-
-| documento | score |
-|---|---|
-| o gato dormiu | 0.6936 |
-| o gato subiu no telhado | 0.4859 |
-| o cachorro latiu | 0.2364 |
-
-"o gato dormiu" ganha de "o gato subiu no telhado" porque é mais curto, então "gato" pesa mais nele. O "cachorro latiu" pontua só por causa do "o".
-
----
-
 ## Juntando tudo: a classe `Indexer` (contrato dos testes)
 
 | Item | O que é |
@@ -274,6 +251,111 @@ Para conferir: `np.linalg.norm(v)` tem que dar `1.0`.
 3. Uma mensagem só com palavras desconhecidas vira um vetor de zeros.
 4. `embed("gato")` é mais parecido com "o gato dormiu" do que com "o cachorro latiu".
 5. No vetor de "o gato", a posição do "o" é menor que a do "gato" (efeito do IDF).
+
+---
+
+## Retrieve: `retrieval.py` (status: a fazer)
+
+A indexação (passos 1 a 8) está pronta e os testes passam. A próxima etapa do RAG é o **retrieve**: receber uma pergunta e devolver os k documentos mais parecidos com ela.
+
+**Por que um arquivo separado:** o `Indexer` só transforma texto em vetor. O `Retriever` guarda os vetores dos documentos e faz a busca. Quando você trocar o TF-IDF por um modelo neural, só o `Indexer` muda.
+
+Arquivo: `src/rag_from_scratch/retrieval.py`
+Testes: `tests/test_retrieval.py`
+
+### R1: `Retriever(indexer)`
+
+**Para que serve:** receber um `Indexer` **já treinado** (com `fit` feito) e guardá-lo em `self.indexer`. O `Retriever` não calcula vocab nem idf: ele só usa o `embed`.
+
+```python
+indexer = Indexer().fit(corpus)
+retriever = Retriever(indexer).index(corpus)
+```
+
+### R2: `.index(docs: list[str]) -> self`
+
+**Para que serve:** calcular **uma vez** o vetor de cada documento e guardar tudo numa matriz, para a busca não precisar recalcular nada.
+
+**Algoritmo:**
+1. Guardar os textos em `self.docs`. A busca devolve o texto, então ele precisa estar guardado.
+2. Fazer o `embed` de cada documento e empilhar numa matriz com `np.stack(...)` (ou `np.array([...])`).
+3. Guardar em `self.doc_vectors` e retornar `self`.
+
+**Forma da matriz:** `(N, V)`, com uma **linha por documento** e uma **coluna por palavra do vocab**. Com o corpus de exemplo, `(3, 8)`.
+
+**Detalhe:** os documentos indexados não precisam ser os mesmos do `fit`. Palavras fora do vocab são ignoradas pelo `embed`. Na prática, porém, você faz o `fit` com os mesmos documentos que indexa.
+
+### R3: `.retrieve(query: str, k: int) -> list[tuple[str, float]]`
+
+**Para que serve:** dada uma pergunta, devolver os k documentos mais parecidos, do mais para o menos parecido.
+
+**Fórmulas:**
+
+```
+q      = embed(query)                       → forma (V,)
+scores = D @ q                              → forma (N,)
+scores[i] = Σⱼ D[i, j] · q[j]  =  cos(docᵢ, query)
+```
+
+`D @ q` é o produto da matriz pelo vetor: calcula o produto escalar da pergunta com **todos** os documentos de uma vez, sem `for`. Como todos os vetores têm norma 1, cada score já é a similaridade de cosseno, que vai de 0 a 1.
+
+**Algoritmo:**
+1. `q = self.indexer.embed(query)`.
+2. `scores = self.doc_vectors @ q`.
+3. `ordem = np.argsort(-scores)` dá os índices do **maior** para o menor score. O `argsort` ordena do menor para o maior, por isso o sinal de menos.
+4. Pegar só os `k` primeiros. Se `k > N`, o fatiamento `[:k]` já limita sozinho.
+5. Montar a lista de `(self.docs[i], float(scores[i]))`, **pulando os scores iguais a 0**.
+6. Retornar a lista.
+
+**Por que `float(...)`:** `scores[i]` é um `np.float32`. O contrato pede um `float` do Python, que fica mais limpo para imprimir e serializar.
+
+**Por que tirar os score 0:** um documento com score 0 não tem nenhuma palavra em comum com a pergunta. Mandá-lo para o LLM só polui o contexto.
+
+**Exemplos** (corpus de exemplo):
+
+| pergunta | k | resultado |
+|---|---|---|
+| `"o gato"` | 3 | `[("o gato dormiu", 0.6936), ("o gato subiu no telhado", 0.4859), ("o cachorro latiu", 0.2364)]` |
+| `"o gato"` | 10 | os mesmos 3 (k é limitado por N) |
+| `"telhado"` | 3 | `[("o gato subiu no telhado", ...)]` (os outros têm score 0) |
+| `"xyz abc"` | 3 | `[]` (nenhuma palavra conhecida) |
+
+"o gato dormiu" ganha de "o gato subiu no telhado" porque é mais curto, então "gato" pesa mais nele. O "cachorro latiu" pontua só por causa do "o".
+
+### Contrato dos testes (`tests/test_retrieval.py`)
+
+| Item | O que é |
+|---|---|
+| `Retriever(indexer)` | recebe um `Indexer` já com `fit` |
+| `.index(docs)` | calcula e guarda `self.doc_vectors` com forma `(N, V)`; retorna `self` |
+| `.doc_vectors` | `np.ndarray` `(N, V)` |
+| `.retrieve(query, k)` | `list[tuple[str, float]]`, ordenada do maior para o menor score, no máximo k itens, sem score 0 |
+
+**O que os testes verificam:**
+1. `doc_vectors` é um `np.ndarray` de forma `(3, 8)`.
+2. O resultado é uma lista de tuplas `(str, float)` com k itens.
+3. A ordem e os scores de `"o gato"` batem com a tabela acima.
+4. Os scores vêm em ordem decrescente.
+5. Com `k=10` e 3 documentos, voltam 3.
+6. Uma pergunta só com palavras desconhecidas devolve `[]`.
+7. Documentos com score 0 não aparecem.
+
+### Erros comuns
+
+- Calcular os vetores dos documentos **dentro** do `retrieve`. Assim a busca recalcula tudo a cada pergunta; esse trabalho é do `index`, que roda uma vez.
+- `np.argsort(scores)` sem o sinal de menos devolve os **piores** primeiro.
+- `q @ D` dá erro de forma (`(V,) @ (N, V)`). O certo é `D @ q` (ou `q @ D.T`).
+- Devolver os índices em vez dos textos.
+- Fazer `fit` dentro do `Retriever`. O `Indexer` já chega treinado.
+
+### Depois do retrieve: chunking
+
+Com textos reais (arquivos, páginas), quebre cada documento em pedaços antes de indexar: por parágrafo ou a cada ~200 palavras, com uma pequena sobreposição entre os pedaços. Cada pedaço vira uma linha de `D`. Sem isso, um documento longo dilui os pesos das palavras e o retrieve devolve blocos grandes demais para caber no prompt.
+
+### Próximas etapas do RAG
+
+1. **Augment:** montar o prompt com a pergunta mais os k pedaços recuperados ("Responda usando apenas o contexto abaixo...").
+2. **Generate:** mandar esse prompt para um LLM e devolver a resposta.
 
 ---
 
