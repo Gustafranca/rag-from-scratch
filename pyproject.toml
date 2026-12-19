@@ -8,6 +8,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.5.5",
+    "requests>=2.34.2",
 ]
 
 [build-system]
@@ -21,3 +22,4 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["slow: chama o Ollama de verdade (pule com -m \"not slow\")"]
